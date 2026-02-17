@@ -124,6 +124,39 @@ require users update their bazel.
 
 The Go version of Bazelisk offers the following new flags and commands:
 
+### Debug logging
+
+Bazelisk includes debug logging support to help troubleshoot issues with version detection, Bazel downloads, and GCS/GitHub API requests. This is useful when investigating version resolution problems or network-related issues.
+
+Enable debug logging by setting the `-v` flag with a verbosity level:
+
+```shell
+bazelisk -v=1 build //...  # Basic debug logging
+bazelisk -v=2 build //...  # More detailed debug logging
+bazelisk -v=3 build //...  # Very detailed debug logging (including pagination details)
+```
+
+Debug logs are written to stderr by default. You can redirect them to a file:
+
+```shell
+bazelisk -v=2 -logtostderr=false -log_dir=/tmp build //... 2>&1 | tee bazelisk.log
+```
+
+Debug logging can also be controlled via the `GLOG_V` environment variable:
+
+```shell
+export GLOG_V=2
+bazelisk build //...
+```
+
+Debug logging automatically includes information about:
+- Version detection and resolution
+- HTTP requests and retries
+- GCS API calls for version discovery
+- GitHub API requests for forks
+- Binary downloads and caching
+- Local Bazel binary usage
+
 ### --strict
 
 `--strict` expands to the set of incompatible flags which may be enabled for the given version of Bazel.

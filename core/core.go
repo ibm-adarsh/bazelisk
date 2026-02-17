@@ -27,6 +27,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/golang/glog"
+
 	"github.com/bazelbuild/bazelisk/config"
 	"github.com/bazelbuild/bazelisk/httputil"
 	"github.com/bazelbuild/bazelisk/platforms"
@@ -229,23 +231,31 @@ type BazelInstallation struct {
 
 // GetBazelInstallation provides a mechanism to find the `bazel` binary to execute, as well as its version
 func GetBazelInstallation(repos *Repositories, config config.Config) (*BazelInstallation, error) {
+	glog.Infof("Getting Bazel installation")
+
 	bazeliskHome, err := getBazeliskHome(config)
 	if err != nil {
+		glog.Errorf("Failed to determine Bazelisk home: %v", err)
 		return nil, fmt.Errorf("could not determine Bazelisk home directory: %v", err)
 	}
+	glog.V(2).Infof("Bazelisk home directory: %s", bazeliskHome)
 
 	err = os.MkdirAll(bazeliskHome, 0755)
 	if err != nil {
+		glog.Errorf("Failed to create Bazelisk home directory: %v", err)
 		return nil, fmt.Errorf("could not create directory %s: %v", bazeliskHome, err)
 	}
 
 	bazelVersionString, err := GetBazelVersion(config)
 	if err != nil {
+		glog.Errorf("Failed to get Bazel version: %v", err)
 		return nil, fmt.Errorf("could not get Bazel version: %v", err)
 	}
+	glog.Infof("Resolved Bazel version string: %s", bazelVersionString)
 
 	bazelPath, err := homedir.Expand(bazelVersionString)
 	if err != nil {
+		glog.Errorf("Failed to expand home directory in path: %v", err)
 		return nil, fmt.Errorf("could not expand home directory in path: %v", err)
 	}
 
@@ -254,22 +264,28 @@ func GetBazelInstallation(repos *Repositories, config config.Config) (*BazelInst
 	// If we aren't using a local Bazel binary, we'll have to parse the version string and
 	// download the version that the user wants.
 	if !filepath.IsAbs(bazelPath) {
+		glog.Infof("Bazel path is not absolute, downloading Bazel version: %s", bazelVersionString)
 		resolvedVersion = bazelVersionString
 		bazelPath, err = downloadBazel(bazelVersionString, bazeliskHome, repos, config)
 		if err != nil {
+			glog.Errorf("Failed to download Bazel: %v", err)
 			return nil, fmt.Errorf("could not download Bazel: %v", err)
 		}
+		glog.Infof("Successfully downloaded Bazel to: %s", bazelPath)
 	} else {
 		// If the Bazel version is an absolute path to a Bazel binary in the filesystem, we can
 		// use it directly. In that case, we don't know which exact version it is, though.
+		glog.Infof("Using local Bazel binary at: %s", bazelPath)
 		resolvedVersion = "unknown"
 		baseDirectory := filepath.Join(bazeliskHome, "local")
 		bazelPath, err = linkLocalBazel(baseDirectory, bazelPath)
 		if err != nil {
+			glog.Errorf("Failed to link local Bazel: %v", err)
 			return nil, fmt.Errorf("could not link local Bazel: %v", err)
 		}
 	}
 
+	glog.Infof("Bazel installation resolved - Version: %s, Path: %s", resolvedVersion, bazelPath)
 	return &BazelInstallation{
 			Version: resolvedVersion,
 			Path:    bazelPath,
@@ -341,20 +357,29 @@ func GetBazelVersion(config config.Config) (string, error) {
 	// - workspace_root/.bazeliskrc exists -> read contents, in contents:
 	//   var "USE_BAZEL_FALLBACK_VERSION" is set to a fallback version format.
 	// - fallback version format "silent:latest"
+	glog.Infof("Starting Bazel version detection")
+
 	bazelVersion := config.Get("USE_BAZEL_VERSION")
 	if len(bazelVersion) != 0 {
+		glog.Infof("Bazel version from USE_BAZEL_VERSION env var: %s", bazelVersion)
 		return bazelVersion, nil
 	}
+	glog.V(2).Infof("USE_BAZEL_VERSION not set")
 
 	workingDirectory, err := os.Getwd()
 	if err != nil {
 		return "", fmt.Errorf("could not get working directory: %v", err)
 	}
+	glog.V(2).Infof("Current working directory: %s", workingDirectory)
 
 	workspaceRoot := ws.FindWorkspaceRoot(workingDirectory)
 	if len(workspaceRoot) != 0 {
+		glog.V(2).Infof("Found workspace root: %s", workspaceRoot)
+
 		bazelVersionPath := filepath.Join(workspaceRoot, ".bazelversion")
 		if _, err := os.Stat(bazelVersionPath); err == nil {
+			glog.V(2).Infof("Found .bazelversion file at: %s", bazelVersionPath)
+
 			f, err := os.Open(bazelVersionPath)
 			if err != nil {
 				return "", fmt.Errorf("could not read %s: %v", bazelVersionPath, err)
@@ -369,27 +394,38 @@ func GetBazelVersion(config config.Config) (string, error) {
 			}
 
 			if len(bazelVersion) != 0 {
+				glog.Infof("Bazel version from .bazelversion file: %s", bazelVersion)
 				return bazelVersion, nil
 			}
+		} else {
+			glog.V(2).Infof(".bazelversion file not found at: %s", bazelVersionPath)
 		}
+	} else {
+		glog.V(2).Infof("No workspace root found")
 	}
 
 	fallbackVersionFormat := config.Get("USE_BAZEL_FALLBACK_VERSION")
 	fallbackVersionMode, fallbackVersion, hasFallbackVersionMode := strings.Cut(fallbackVersionFormat, ":")
 	if !hasFallbackVersionMode {
-		fallbackVersionMode, fallbackVersion, hasFallbackVersionMode = "silent", fallbackVersionMode, true
+		fallbackVersionMode, fallbackVersion, hasFallbackVersionMode = "silent", fallbackVersionFormat, true
 	}
 	if len(fallbackVersion) == 0 {
 		fallbackVersion = "latest"
 	}
+
+	glog.V(2).Infof("Using fallback version: %s (mode: %s)", fallbackVersion, fallbackVersionMode)
+
 	if fallbackVersionMode == "error" {
+		glog.Errorf("Error mode for fallback version: %s", fallbackVersion)
 		return "", fmt.Errorf("not allowed to use fallback version %q", fallbackVersion)
 	}
 	if fallbackVersionMode == "warn" {
 		log.Printf("Warning: used fallback version %q\n", fallbackVersion)
+		glog.Warningf("Used fallback version: %s", fallbackVersion)
 		return fallbackVersion, nil
 	}
 	if fallbackVersionMode == "silent" {
+		glog.Infof("Bazel version from fallback (silent mode): %s", fallbackVersion)
 		return fallbackVersion, nil
 	}
 	return "", fmt.Errorf("invalid fallback version format %q (effectively %q)", fallbackVersionFormat, fmt.Sprintf("%s:%s", fallbackVersionMode, fallbackVersion))
@@ -412,20 +448,27 @@ func parseBazelForkAndVersion(bazelForkAndVersion string) (string, string, error
 }
 
 func downloadBazel(bazelVersionString string, bazeliskHome string, repos *Repositories, config config.Config) (string, error) {
+	glog.Infof("Downloading Bazel with version string: %s", bazelVersionString)
+
 	bazelFork, bazelVersion, err := parseBazelForkAndVersion(bazelVersionString)
 	if err != nil {
+		glog.Errorf("Failed to parse Bazel fork and version: %v", err)
 		return "", fmt.Errorf("could not parse Bazel fork and version: %v", err)
 	}
+	glog.V(2).Infof("Parsed fork: %s, version: %s", bazelFork, bazelVersion)
 
 	resolvedBazelVersion, downloader, err := repos.ResolveVersion(bazeliskHome, bazelFork, bazelVersion, config)
 	if err != nil {
+		glog.Errorf("Failed to resolve version %s: %v", bazelVersion, err)
 		return "", fmt.Errorf("could not resolve the version '%s' to an actual version number: %v", bazelVersion, err)
 	}
+	glog.Infof("Resolved Bazel version: %s", resolvedBazelVersion)
 
 	bazelForkOrURL := dirForURL(config.Get(BaseURLEnv))
 	if len(bazelForkOrURL) == 0 {
 		bazelForkOrURL = bazelFork
 	}
+	glog.V(2).Infof("Using fork/URL directory: %s", bazelForkOrURL)
 
 	bazelPath, err := downloadBazelIfNecessary(resolvedBazelVersion, bazeliskHome, bazelForkOrURL, repos, config, downloader)
 	return bazelPath, err

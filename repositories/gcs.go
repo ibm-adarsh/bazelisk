@@ -16,6 +16,7 @@ import (
 	"github.com/bazelbuild/bazelisk/httputil"
 	"github.com/bazelbuild/bazelisk/platforms"
 	"github.com/bazelbuild/bazelisk/versions"
+	"github.com/golang/glog"
 )
 
 const (
@@ -32,21 +33,30 @@ type GCSRepo struct{}
 
 // GetLTSVersions returns the versions of all available Bazel releases in this repository that match the given filter.
 func (gcs *GCSRepo) GetLTSVersions(bazeliskHome string, opts *core.FilterOpts) ([]string, error) {
+	glog.Infof("Fetching LTS versions with track filter: %d, max results: %d", opts.Track, opts.MaxResults)
 	history, err := getVersionHistoryFromGCS()
 	if err != nil {
+		glog.Errorf("Failed to get version history from GCS: %v", err)
 		return []string{}, err
 	}
+	glog.V(2).Infof("Retrieved version history with %d versions", len(history))
+
 	matches, err := gcs.matchingVersions(history, opts)
 	if err != nil {
+		glog.Errorf("Failed to find matching versions: %v", err)
 		return []string{}, err
 	}
+
 	if len(matches) == 0 {
 		var suffix string
 		if opts.Track > 0 {
 			suffix = fmt.Sprintf(" for track %d", opts.Track)
 		}
+		glog.Warningf("No LTS Bazel binaries found%s", suffix)
 		return []string{}, fmt.Errorf("could not find any LTS Bazel binaries%s", suffix)
 	}
+
+	glog.Infof("Found %d matching LTS versions: %v", len(matches), matches)
 	return matches, nil
 }
 
@@ -67,13 +77,18 @@ func listDirectoriesInBucket(prefix string) ([]string, error) {
 		baseURL = fmt.Sprintf("%s&prefix=%s", baseURL, prefix)
 	}
 
+	glog.V(2).Infof("Listing GCS bucket directories with prefix: %s", prefix)
+
 	var prefixes []string
 	var nextPageToken = ""
+	pageNum := 1
 	for {
 		var url = baseURL
 		if nextPageToken != "" {
 			url = fmt.Sprintf("%s&pageToken=%s", baseURL, nextPageToken)
 		}
+
+		glog.V(3).Infof("Fetching page %d from GCS API", pageNum)
 
 		var content []byte
 		var err error
@@ -84,28 +99,38 @@ func listDirectoriesInBucket(prefix string) ([]string, error) {
 		for attempt := 0; attempt < 5; attempt++ {
 			content, _, err = httputil.ReadRemoteFile(url, "")
 			if err == nil {
+				glog.V(3).Infof("Successfully fetched page %d from GCS API on attempt %d", pageNum, attempt+1)
 				break
+			}
+			if attempt < 4 {
+				glog.V(2).Infof("GCS API request failed (attempt %d/5), retrying in %v: %v", attempt+1, waitTime, err)
 			}
 			time.Sleep(waitTime)
 			waitTime *= 2
 		}
 
 		if err != nil {
+			glog.Errorf("Failed to fetch from GCS API after 5 attempts: %v", err)
 			return nil, fmt.Errorf("could not list GCS objects at %s: %v", url, err)
 		}
 
 		var response GcsListResponse
 		if err := json.Unmarshal(content, &response); err != nil {
+			glog.Errorf("Failed to parse GCS response JSON: %v", err)
 			return nil, fmt.Errorf("could not parse GCS index JSON: %v", err)
 		}
 
+		glog.V(2).Infof("GCS page %d contains %d prefixes, next page token: %v", pageNum, len(response.Prefixes), response.NextPageToken != "")
 		prefixes = append(prefixes, response.Prefixes...)
 
 		if response.NextPageToken == "" {
 			break
 		}
 		nextPageToken = response.NextPageToken
+		pageNum++
 	}
+
+	glog.V(2).Infof("Retrieved %d total prefixes from GCS", len(prefixes))
 	return prefixes, nil
 }
 
@@ -132,6 +157,8 @@ func getVersionsFromGCSPrefixes(versions []string) []string {
 }
 
 func (gcs *GCSRepo) matchingVersions(history []string, opts *core.FilterOpts) ([]string, error) {
+	glog.V(2).Infof("Matching versions from %d historical versions, track: %d, max: %d", len(history), opts.Track, opts.MaxResults)
+
 	descendingMatches := make([]string, 0)
 	// history is a list of base versions in ascending order (i.e. X.Y.Z, no rolling releases or candidates).
 	for hpos := len(history) - 1; hpos >= 0; hpos-- {
@@ -139,36 +166,49 @@ func (gcs *GCSRepo) matchingVersions(history []string, opts *core.FilterOpts) ([
 		if opts.Track > 0 {
 			track, err := getTrack(baseVersion)
 			if err != nil {
+				glog.V(3).Infof("Skipping invalid version in history: %s", baseVersion)
 				continue // Ignore invalid GCS entries for now
 			}
 			if track > opts.Track {
+				glog.V(3).Infof("Skipping base version %s (track %d > %d)", baseVersion, track, opts.Track)
 				continue
 			} else if track < opts.Track {
+				glog.V(3).Infof("Track %d lower than requested %d, stopping search", track, opts.Track)
 				break
 			}
 		}
 
 		// Append slash to match directories
 		bucket := fmt.Sprintf("%s/", history[hpos])
+		glog.V(2).Infof("Searching for versions under base version: %s", baseVersion)
+
 		prefixes, err := listDirectoriesInBucket(bucket)
 		if err != nil {
+			glog.Errorf("Failed to list versions for base %s: %v", baseVersion, err)
 			return []string{}, fmt.Errorf("could not list LTS releases/candidates: %v", err)
 		}
 
 		// Ascending list of rc versions, followed by the release version (if it exists) and a rolling identifier (if there are rolling releases).
 		versions := getVersionsFromGCSPrefixes(prefixes)
+		glog.V(2).Infof("Found %d versions for base %s", len(versions), baseVersion)
+
 		for vpos := len(versions) - 1; vpos >= 0; vpos-- {
 			curr := versions[vpos]
 			if strings.Contains(curr, "rolling") || !opts.Filter(curr) {
+				glog.V(3).Infof("Filtering out version: %s (rolling or doesn't match filter)", curr)
 				continue
 			}
 
+			glog.V(2).Infof("Adding matching version: %s", curr)
 			descendingMatches = append(descendingMatches, curr)
 			if len(descendingMatches) == opts.MaxResults {
+				glog.V(2).Infof("Reached max results limit of %d", opts.MaxResults)
 				return descendingMatches, nil
 			}
 		}
 	}
+
+	glog.V(2).Infof("Found %d matching versions total", len(descendingMatches))
 	return descendingMatches, nil
 }
 
@@ -182,8 +222,11 @@ func getTrack(version string) (int, error) {
 
 // DownloadLTS downloads the given Bazel LTS release (candidate) into the specified location and returns the absolute path.
 func (gcs *GCSRepo) DownloadLTS(version, destDir, destFile string, config config.Config) (string, error) {
+	glog.Infof("Downloading LTS version: %s", version)
+
 	srcFile, err := platforms.DetermineBazelFilename(version, true, config)
 	if err != nil {
+		glog.Errorf("Failed to determine Bazel filename for LTS %s: %v", version, err)
 		return "", err
 	}
 
@@ -191,11 +234,14 @@ func (gcs *GCSRepo) DownloadLTS(version, destDir, destFile string, config config
 	if strings.Contains(version, "rc") {
 		versionComponents := strings.Split(version, "rc")
 		baseVersion, folder = versionComponents[0], "rc"+versionComponents[1]
+		glog.V(2).Infof("LTS is a release candidate: base=%s, rc=%s", baseVersion, folder)
 	} else {
 		baseVersion, folder = version, "release"
+		glog.V(2).Infof("LTS is a release version: base=%s", baseVersion)
 	}
 
 	url := fmt.Sprintf("%s/%s/%s/%s", ltsBaseURL, baseVersion, folder, srcFile)
+	glog.V(2).Infof("LTS download URL: %s", url)
 	return httputil.DownloadBinary(url, destDir, destFile, config)
 }
 
@@ -203,28 +249,38 @@ func (gcs *GCSRepo) DownloadLTS(version, destDir, destFile string, config config
 
 // GetLastGreenCommit returns the most recent commit at which a Bazel binary is successfully built.
 func (gcs *GCSRepo) GetLastGreenCommit(bazeliskHome string) (string, error) {
+	glog.Infof("Fetching last green commit from %s", lastGreenCommitURL)
+
 	content, _, err := httputil.ReadRemoteFile(lastGreenCommitURL, "")
 	if err != nil {
+		glog.Errorf("Failed to fetch last green commit: %v", err)
 		return "", fmt.Errorf("could not determine last green commit: %v", err)
 	}
 
 	// Validate the content does look like a commit hash
 	commit := strings.TrimSpace(string(content))
 	if !versions.MatchCommitPattern(commit) {
+		glog.Errorf("Invalid commit hash format: %s", commit)
 		return "", fmt.Errorf("invalid commit hash: %s", commit)
 	}
 
+	glog.Infof("Last green commit: %s", commit)
 	return commit, nil
 }
 
 // DownloadAtCommit downloads a Bazel binary built at the given commit into the specified location and returns the absolute path.
 func (gcs *GCSRepo) DownloadAtCommit(commit, destDir, destFile string, config config.Config) (string, error) {
 	log.Printf("Using unreleased version at commit %s", commit)
+	glog.Infof("Downloading Bazel binary at commit %s", commit)
+
 	platform, err := platforms.GetPlatform()
 	if err != nil {
+		glog.Errorf("Failed to determine platform: %v", err)
 		return "", err
 	}
+
 	url := fmt.Sprintf("%s/%s/%s/bazel", commitBaseURL, platform, commit)
+	glog.V(2).Infof("Download URL: %s", url)
 	return httputil.DownloadBinary(url, destDir, destFile, config)
 }
 
@@ -232,8 +288,11 @@ func (gcs *GCSRepo) DownloadAtCommit(commit, destDir, destFile string, config co
 
 // GetRollingVersions returns a list of all available rolling release versions for the newest release.
 func (gcs *GCSRepo) GetRollingVersions(bazeliskHome string) ([]string, error) {
+	glog.Infof("Fetching rolling release versions")
+
 	history, err := getVersionHistoryFromGCS()
 	if err != nil {
+		glog.Errorf("Failed to get version history for rolling versions: %v", err)
 		return []string{}, err
 	}
 
@@ -246,8 +305,11 @@ func (gcs *GCSRepo) GetRollingVersions(bazeliskHome string) ([]string, error) {
 	// has been pushed.
 	for offset := 1; offset <= 2; offset++ {
 		current := history[len(history)-offset]
+		glog.V(2).Infof("Searching for rolling versions in track: %s (offset %d)", current, offset)
+
 		versions, err := listDirectoriesInBucket(current + "/rolling/")
 		if err != nil {
+			glog.Errorf("Failed to list rolling versions for %s: %v", current, err)
 			return []string{}, err
 		}
 
@@ -257,22 +319,30 @@ func (gcs *GCSRepo) GetRollingVersions(bazeliskHome string) ([]string, error) {
 				releases = append(releases, strings.Split(v, "/")[2])
 			}
 		}
+
 		if len(releases) > 0 {
+			glog.Infof("Found %d rolling versions in track %s", len(releases), current)
 			return releases, nil
 		}
+		glog.V(2).Infof("No rolling versions found in track %s", current)
 	}
 
+	glog.Warningf("No rolling versions found")
 	return nil, nil
 }
 
 // DownloadRolling downloads the given Bazel version into the specified location and returns the absolute path.
 func (gcs *GCSRepo) DownloadRolling(version, destDir, destFile string, config config.Config) (string, error) {
+	glog.Infof("Downloading rolling release version: %s", version)
+
 	srcFile, err := platforms.DetermineBazelFilename(version, true, config)
 	if err != nil {
+		glog.Errorf("Failed to determine Bazel filename for rolling %s: %v", version, err)
 		return "", err
 	}
 
 	releaseVersion := strings.Split(version, "-")[0]
 	url := fmt.Sprintf("%s/%s/rolling/%s/%s", ltsBaseURL, releaseVersion, version, srcFile)
+	glog.V(2).Infof("Rolling release download URL: %s", url)
 	return httputil.DownloadBinary(url, destDir, destFile, config)
 }

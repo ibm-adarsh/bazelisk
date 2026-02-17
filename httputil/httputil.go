@@ -17,6 +17,7 @@ import (
 	"time"
 
 	netrc "github.com/bgentry/go-netrc/netrc"
+	"github.com/golang/glog"
 	homedir "github.com/mitchellh/go-homedir"
 
 	"github.com/bazelbuild/bazelisk/config"
@@ -87,19 +88,30 @@ func get(url, auth string) (*http.Response, error) {
 	req.Header.Set("User-Agent", UserAgent)
 	if auth != "" {
 		req.Header.Set("Authorization", auth)
+		glog.Infof("GET request to %s with authorization header", url)
+	} else {
+		glog.Infof("GET request to %s", url)
 	}
+
 	client := &http.Client{Transport: DefaultTransport}
 	deadline := RetryClock.Now().Add(MaxRequestDuration)
 	var lastFailure string
 	for attempt := 0; attempt <= MaxRetries; attempt++ {
+		glog.V(2).Infof("HTTP GET attempt %d/%d for %s", attempt+1, MaxRetries+1, url)
 		res, err := client.Do(req)
 		if !shouldRetry(res, err) {
+			if res != nil {
+				glog.Infof("HTTP GET request succeeded with status code %d for %s", res.StatusCode, url)
+			} else if err != nil {
+				glog.Infof("HTTP GET request failed: %v", err)
+			}
 			return res, err
 		}
 
 		if res != nil {
 			// Need to retry, close the response body immediately to release resources.
 			// See https://github.com/googleapis/google-cloud-go/issues/7440#issuecomment-1491008639
+			glog.V(2).Infof("HTTP GET request needs retry (status %d), closing response body for %s", res.StatusCode, url)
 			res.Body.Close()
 		}
 
@@ -118,6 +130,7 @@ func get(url, auth string) (*http.Response, error) {
 			return nil, fmt.Errorf("unable to complete %d requests to %s within %v. Most recent failure: %s", attempt+1, url, MaxRequestDuration, lastFailure)
 		}
 		if attempt < MaxRetries {
+			glog.V(2).Infof("Retrying HTTP GET in %v (attempt %d/%d)", waitFor, attempt+1, MaxRetries)
 			RetryClock.Sleep(waitFor)
 		}
 	}
@@ -169,6 +182,7 @@ func tryFindNetrcFileCreds(host string) (string, error) {
 	n, err := netrc.ParseFile(file)
 	if err != nil {
 		// netrc does not exist or we can't read it
+		glog.V(2).Infof("Could not read netrc file at %s: %v", file, err)
 		return "", err
 	}
 
@@ -177,10 +191,12 @@ func tryFindNetrcFileCreds(host string) (string, error) {
 		// if host is not found, we should proceed without providing any Authorization header,
 		// because remote host may not have auth at all.
 		log.Printf("Skipping basic authentication for %s because no credentials found in %s", host, file)
+		glog.V(2).Infof("No credentials found in netrc for host %s", host)
 		return "", fmt.Errorf("could not find creds for %s in netrc %s", host, file)
 	}
 
 	log.Printf("Using basic authentication credentials for host %s from %s", host, file)
+	glog.Infof("Found credentials in netrc for host %s", host)
 
 	token := b64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%s:%s", m.Login, m.Password)))
 	return fmt.Sprintf("Basic %s", token), nil
@@ -195,6 +211,8 @@ func DownloadBinary(originURL, destDir, destFile string, config config.Config) (
 	destinationPath := filepath.Join(destDir, destFile)
 
 	if _, err := os.Stat(destinationPath); err != nil {
+		glog.Infof("Binary not found at %s, downloading from %s", destinationPath, originURL)
+
 		tmpfile, err := os.CreateTemp(destDir, "download")
 		if err != nil {
 			return "", fmt.Errorf("could not create temporary file: %v", err)
@@ -213,12 +231,14 @@ func DownloadBinary(originURL, destDir, destFile string, config config.Config) (
 		}
 
 		log.Printf("Downloading %s...", originURL)
+		glog.Infof("Starting download from %s to temporary file %s", originURL, tmpfile.Name())
 
 		var auth string = ""
 		t, err := tryFindNetrcFileCreds(u.Host)
 		if err == nil {
 			// successfully parsed netrc for given host
 			auth = t
+			glog.V(2).Infof("Found netrc credentials for host %s", u.Host)
 		}
 
 		resp, err := get(originURL, auth)
@@ -228,11 +248,13 @@ func DownloadBinary(originURL, destDir, destFile string, config config.Config) (
 		defer resp.Body.Close()
 
 		if resp.StatusCode == 404 {
+			glog.Infof("Binary not found (404) at %s", originURL)
 			return "", NotFound
 		} else if resp.StatusCode != 200 {
 			return "", fmt.Errorf("HTTP GET %s failed with error %v", originURL, resp.StatusCode)
 		}
 
+		glog.V(2).Infof("Download started, content length: %d bytes", resp.ContentLength)
 		_, err = io.Copy(
 			// Add a progress bar during download.
 			progress.Writer(tmpfile, "Downloading", resp.ContentLength, config),
@@ -242,6 +264,7 @@ func DownloadBinary(originURL, destDir, destFile string, config config.Config) (
 			return "", fmt.Errorf("could not copy from %s to %s: %v", originURL, tmpfile.Name(), err)
 		}
 
+		glog.V(2).Infof("Download completed, making file executable")
 		err = os.Chmod(tmpfile.Name(), 0755)
 		if err != nil {
 			return "", fmt.Errorf("could not chmod file %s: %v", tmpfile.Name(), err)
@@ -252,6 +275,9 @@ func DownloadBinary(originURL, destDir, destFile string, config config.Config) (
 		if err != nil {
 			return "", fmt.Errorf("could not move %s to %s: %v", tmpfile.Name(), destinationPath, err)
 		}
+		glog.Infof("Binary successfully downloaded and installed at %s", destinationPath)
+	} else {
+		glog.V(2).Infof("Binary already exists at %s, skipping download", destinationPath)
 	}
 
 	return destinationPath, nil
@@ -268,26 +294,37 @@ func MaybeDownload(bazeliskHome, url, filename, description, auth string, merger
 	cachePath := filepath.Join(bazeliskHome, filename)
 	if cacheStat, err := os.Stat(cachePath); err == nil {
 		if time.Since(cacheStat.ModTime()).Hours() < 1 {
+			glog.Infof("Using cached file for %s at %s (modified %v ago)", description, cachePath, time.Since(cacheStat.ModTime()))
 			res, err := os.ReadFile(cachePath)
 			if err != nil {
 				return nil, fmt.Errorf("could not read %s: %v", cachePath, err)
 			}
 			return res, nil
 		}
+		glog.V(2).Infof("Cache for %s at %s is outdated (modified %v ago), refreshing", description, cachePath, time.Since(cacheStat.ModTime()))
 	}
 
+	glog.Infof("Downloading %s from %s", description, url)
 	contents := make([][]byte, 0)
 	nextURL := url
+	pageNum := 1
 	for nextURL != "" {
+		glog.V(2).Infof("Fetching page %d from %s", pageNum, nextURL)
 		// We could also use go-github here, but I can't get it to build with Bazel's rules_go and it pulls in a lot of dependencies.
 		body, headers, err := ReadRemoteFile(nextURL, auth)
 		if err != nil {
 			return nil, fmt.Errorf("could not download %s: %v", description, err)
 		}
+		glog.V(2).Infof("Received page %d with %d bytes", pageNum, len(body))
 		contents = append(contents, body)
 		nextURL = getNextURL(headers)
+		if nextURL != "" {
+			pageNum++
+			glog.V(2).Infof("Found next page URL: %s", nextURL)
+		}
 	}
 
+	glog.V(2).Infof("Merging %d chunks", len(contents))
 	merged, err := merger(contents)
 	if err != nil {
 		return nil, fmt.Errorf("failed to merge %d chunks from %s: %v", len(contents), url, err)
@@ -298,6 +335,7 @@ func MaybeDownload(bazeliskHome, url, filename, description, auth string, merger
 		return nil, fmt.Errorf("could not create %s: %v", cachePath, err)
 	}
 
+	glog.Infof("Successfully cached %s to %s", description, cachePath)
 	return merged, nil
 }
 
